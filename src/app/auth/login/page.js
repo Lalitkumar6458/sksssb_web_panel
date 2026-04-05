@@ -1,693 +1,552 @@
 "use client";
-import React, { useState, useEffect } from 'react';
-import { Mail, Lock, ArrowRight, Heart, Eye, EyeOff, CheckCircle, Phone } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Mail, Lock, ArrowRight, Heart, Eye, EyeOff, CheckCircle, Shield } from 'lucide-react';
 import { signInWithEmailAndPassword, sendPasswordResetEmail } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db } from '../../../../lib/firbase-client';
 import { message } from 'antd';
 import { useRouter } from 'next/navigation';
 
+// ─── OTP Component ─────────────────────────────────────────────────────────────
+// Uses ONE hidden real input + CSS grid visual boxes.
+// Grid uses `1fr` columns so it ALWAYS fits the container — never overflows.
+const OtpInput = ({ value, onChange, disabled }) => {
+  const inputRef = useRef(null);
+  const filled = value.length;
+
+  const handleChange = (e) => {
+    const raw = e.target.value.replace(/\D/g, '').slice(0, 6);
+    onChange(raw);
+  };
+
+  const handlePaste = (e) => {
+    e.preventDefault();
+    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
+    if (pasted) onChange(pasted);
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Backspace' && value === '') e.preventDefault();
+  };
+
+  return (
+    <div
+      onClick={() => !disabled && inputRef.current?.focus()}
+      style={{ position: 'relative', cursor: 'text', WebkitUserSelect: 'none', userSelect: 'none' }}
+    >
+      {/* Hidden real input */}
+      <input
+        ref={inputRef}
+        type="text"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        value={value}
+        onChange={handleChange}
+        onPaste={handlePaste}
+        onKeyDown={handleKeyDown}
+        disabled={disabled}
+        maxLength={6}
+        style={{
+          position: 'absolute',
+          opacity: 0,
+          width: '100%',
+          height: '100%',
+          top: 0,
+          left: 0,
+          cursor: 'text',
+          zIndex: 10,
+          fontSize: '16px', // prevents iOS zoom-in
+        }}
+      />
+
+      {/* Visual boxes — CSS grid 1fr so they shrink on small screens */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '6px', width: '100%' }}>
+        {Array.from({ length: 6 }).map((_, i) => {
+          const digit    = value[i] ?? '';
+          const isCursor = i === filled && filled < 6 && !disabled;
+          const isFilled = i < filled;
+
+          return (
+            <div
+              key={i}
+              style={{
+                aspectRatio: '1 / 1.15',
+                maxHeight: '60px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: '10px',
+                border: `2px solid ${isCursor ? '#e11d48' : isFilled ? '#fda4af' : '#e5e7eb'}`,
+                background: isFilled ? '#fff1f2' : isCursor ? '#fff5f6' : '#fff',
+                fontSize: 'clamp(16px, 4.5vw, 24px)',
+                fontWeight: 700,
+                color: '#be123c',
+                transition: 'border-color 0.12s, background 0.12s, box-shadow 0.12s',
+                boxShadow: isCursor ? '0 0 0 3px #fecdd3' : 'none',
+              }}
+            >
+              {digit || (isCursor
+                ? <span style={{
+                    display: 'block',
+                    width: '2px',
+                    height: '1.2em',
+                    background: '#e11d48',
+                    borderRadius: '1px',
+                    animation: 'otpBlink 1s step-end infinite',
+                  }}
+                />
+                : null
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <style>{`
+        @keyframes otpBlink {
+          0%,100% { opacity:1; }
+          50%      { opacity:0; }
+        }
+      `}</style>
+    </div>
+  );
+};
+
+// ─── Main Login Page ───────────────────────────────────────────────────────────
 const LoginPage = () => {
-  const [view, setView] = useState('login');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [otp, setOtp] = useState(['', '', '', '', '', '']);
+  const [view, setView]                 = useState('login');
+  const [email, setEmail]               = useState('');
+  const [password, setPassword]         = useState('');
+  const [otpValue, setOtpValue]         = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [otpTimer, setOtpTimer] = useState(0);
-  const [otpResendDisabled, setOtpResendDisabled] = useState(true);
+  const [loading, setLoading]           = useState(false);
+  const [otpTimer, setOtpTimer]         = useState(0);
+  const [canResend, setCanResend]       = useState(false);
   const [isOtpVerified, setIsOtpVerified] = useState(false);
-  const [messageApi, contextHolder] = message.useMessage();
- 
+  const [messageApi, contextHolder]     = message.useMessage();
   const router = useRouter();
-  // Timer for OTP expiration (1 minute)
+
   useEffect(() => {
-    let interval;
+    let t;
     if (otpTimer > 0) {
-      interval = setInterval(() => {
-        setOtpTimer((prev) => prev - 1);
-      }, 1000);
+      t = setInterval(() => setOtpTimer((p) => p - 1), 1000);
     } else {
-      setOtpResendDisabled(false);
+      setCanResend(true);
     }
-    return () => clearInterval(interval);
+    return () => clearInterval(t);
   }, [otpTimer]);
 
-  // Show success/error messages using Ant Design
-  const showMessage = (type, content) => {
-    messageApi.open({
-      type,
-      content,
-      duration: 3,
-    });
-  };
+  const showMsg = (type, content) => messageApi.open({ type, content, duration: 3 });
 
-  // Check if email exists in database and get user status
   const checkEmailAndStatus = async () => {
     try {
-      const response = await fetch('/api/auth/check-email', {
+      const res  = await fetch('/api/auth/check-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email })
+        body: JSON.stringify({ email }),
       });
-      
-      const data = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(data.message || 'Email check failed');
-      }
-      
-      return {
-        exists: data.exists,
-        firestore: data.firestore,
-        auth: data.auth,
-        status: data.status || 'active' // Get status from API response
-      };
-    } catch (error) {
-      console.error('Email check error:', error);
-      showMessage('error', error.message || 'Error checking email');
-      return { exists: false, firestore: false, auth: false, status: null };
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Email check failed');
+      return { exists: data.exists, status: data.status || 'active' };
+    } catch (err) {
+      showMsg('error', err.message || 'Error checking email');
+      return { exists: false, status: null };
     }
   };
 
-  // Send OTP to email
   const sendOtp = async () => {
     try {
-      const response = await fetch('/api/auth/send-otp', {
+      const res  = await fetch('/api/auth/send-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email })
+        body: JSON.stringify({ email }),
       });
-      
-      const data = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(data.message || 'Failed to send OTP');
-      }
-      
-      // Reset OTP state
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Failed to send OTP');
       setIsOtpVerified(false);
-      setOtp(['', '', '', '', '', '']);
-      
-      // Start OTP timer (1 minute = 60 seconds)
+      setOtpValue('');
       setOtpTimer(60);
-      setOtpResendDisabled(true);
-      
-      showMessage('success', `OTP sent to ${email}`);
+      setCanResend(false);
+      showMsg('success', `OTP sent to ${email}`);
       return data.success;
-    } catch (error) {
-      console.error('OTP send error:', error);
-      showMessage('error', error.message || 'Error sending OTP');
+    } catch (err) {
+      showMsg('error', err.message || 'Error sending OTP');
       return false;
     }
   };
 
-  // Verify OTP
   const verifyOtp = async () => {
-    const otpValue = otp.join('');
-    if (otpValue.length !== 6) {
-      showMessage('warning', 'Please enter complete 6-digit OTP');
-      return false;
-    }
-
+    if (otpValue.length !== 6) { showMsg('warning', 'Please enter the complete 6-digit OTP'); return; }
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/verify-otp', {
+      const res  = await fetch('/api/auth/verify-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          email,
-          otp: otpValue 
-        })
+        body: JSON.stringify({ email, otp: otpValue }),
       });
-      
-      const data = await response.json();
-      
-      if (!response.ok) {
-        throw new Error(data.message || 'OTP verification failed');
-      }
-      
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Verification failed');
       if (data.success) {
         setIsOtpVerified(true);
-        showMessage('success', 'OTP verified successfully!');
-        return true;
+        showMsg('success', 'OTP verified!');
       } else {
-        showMessage('error', 'Invalid OTP. Please try again.');
-        return false;
+        showMsg('error', 'Invalid OTP. Please try again.');
+        setOtpValue('');
       }
-    } catch (error) {
-      console.error('OTP verify error:', error);
-      showMessage('error', error.message || 'Error verifying OTP');
-      return false;
+    } catch (err) {
+      showMsg('error', err.message || 'Error verifying OTP');
     } finally {
       setLoading(false);
     }
   };
 
-  // Get device info for session
   const getDeviceInfo = () => {
-    const userAgent = navigator.userAgent;
+    const ua = navigator.userAgent;
     return {
-      device: /mobile/i.test(userAgent) ? 'Mobile' : 'Desktop',
-      os: userAgent.match(/\(([^)]+)\)/)?.[1] || 'Unknown OS',
-      browser: userAgent.match(/(chrome|firefox|safari|edge|opera)/i)?.[0] || 'Unknown Browser'
+      device:  /mobile/i.test(ua) ? 'Mobile' : 'Desktop',
+      os:      ua.match(/\(([^)]+)\)/)?.[1] || 'Unknown OS',
+      browser: ua.match(/(chrome|firefox|safari|edge|opera)/i)?.[0] || 'Unknown',
     };
   };
 
-  // Save session to Firestore
   const saveSession = async (userId, sessionToken) => {
     try {
-      const deviceInfo = getDeviceInfo();
-      const ipRes = await fetch("https://ipapi.co/json/");
-      const locationData = await ipRes.json();
-
-      const session = {
-        ip: locationData.ip,
-        location: `${locationData.city}, ${locationData.region}, ${locationData.country_name}`,
-        pinCode: locationData.postal,
-        device: deviceInfo.device,
-        os: deviceInfo.os,
-        browser: deviceInfo.browser,
+      const d   = getDeviceInfo();
+      const loc = await (await fetch('https://ipapi.co/json/')).json();
+      await setDoc(doc(db, 'users', userId, 'sessions', sessionToken), {
+        ip: loc.ip,
+        location: `${loc.city}, ${loc.region}, ${loc.country_name}`,
+        pinCode: loc.postal,
+        ...d,
         createdAt: new Date().toISOString(),
         lastActive: new Date().toISOString(),
         sessionToken,
-      };
-
-      await setDoc(doc(db, "users", userId, "sessions", sessionToken), session);
-      console.log('Session saved successfully');
-    } catch (error) {
-      console.error('Error saving session:', error);
+      });
+    } catch (err) {
+      console.error('Session save error:', err);
     }
   };
 
-  // Generate session token
-  const generateSessionToken = () => {
-    return 'session_' + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
-  };
+  const generateToken = () =>
+    'session_' + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
 
-  // Handle email submission (Step 1)
   const handleEmailSubmit = async () => {
-    if (!email) {
-      showMessage('warning', 'Please enter your email');
-      return;
-    }
-
+    if (!email) { showMsg('warning', 'Please enter your email'); return; }
     setLoading(true);
     try {
-      // Check if email exists and get status
-      const emailCheck = await checkEmailAndStatus();
-      
-      if (!emailCheck.exists) {
-        showMessage('error', 'Email not found. Please check your email or contact administrator.');
-        setLoading(false);
-        return;
+      const chk = await checkEmailAndStatus();
+      if (!chk.exists) { showMsg('error', 'Email not found. Contact administrator.'); return; }
+      if (chk.status?.toLowerCase() !== 'active') {
+        showMsg('error', `Account is ${chk.status}. Contact administrator.`); return;
       }
-
-      // Check user status - DON'T proceed if not active
-      if (emailCheck.status && emailCheck.status.toLowerCase() !== 'active') {
-        showMessage('error', `Your account is ${emailCheck.status}. Please contact administrator for assistance.`);
-        setLoading(false);
-        return; // STOP HERE - Don't send OTP
-      }
-
-      // Send OTP only if account is active
-      const otpSent = await sendOtp();
-      
-      if (otpSent) {
-        setView('loginOtp');
-      }
-    } catch (error) {
-      console.error('Email submission error:', error);
-    } finally {
-      setLoading(false);
-    }
+      const sent = await sendOtp();
+      if (sent) setView('loginOtp');
+    } finally { setLoading(false); }
   };
 
-  // Handle OTP verification button click
-  const handleVerifyOtp = async () => {
-    await verifyOtp();
-  };
-
-  // Handle login after OTP verification
   const handleLoginWithPassword = async () => {
-    if (!password) {
-      showMessage('warning', 'Please enter your password');
-      return;
-    }
-
-    if (!isOtpVerified) {
-      showMessage('warning', 'Please verify OTP first');
-      return;
-    }
-
+    if (!password)     { showMsg('warning', 'Please enter your password'); return; }
+    if (!isOtpVerified) { showMsg('warning', 'Please verify OTP first'); return; }
     setLoading(true);
     try {
-      // Firebase login with email and password
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      const user = userCredential.user;
-
-      // Double-check user status from Firestore after login
-      const userRef = doc(db, 'users', user.uid); // Assuming users are stored by UID
-      const userDoc = await getDoc(userRef);
-      
+      const cred    = await signInWithEmailAndPassword(auth, email, password);
+      const userDoc = await getDoc(doc(db, 'users', cred.user.uid));
       if (userDoc.exists()) {
-        const userData = userDoc.data();
-        if (userData.status && userData.status.toLowerCase() !== 'active') {
-          // Log out user if account is not active
+        const ud = userDoc.data();
+        if (ud.status?.toLowerCase() !== 'active') {
           await auth.signOut();
-          showMessage('error', `Your account is ${userData.status}. Please contact administrator.`);
-          setLoading(false);
-          return;
+          showMsg('error', `Account is ${ud.status}. Contact administrator.`); return;
         }
       }
-
-      // Generate or get session token
-      let sessionToken = localStorage.getItem("session_token");
-      if (!sessionToken) {
-        sessionToken = generateSessionToken();
-        localStorage.setItem("session_token", sessionToken);
-      }
-
-      // Save session info
-      await saveSession(user.uid, sessionToken);
-
-      showMessage('success', 'Login successful! Redirecting...');
-      
-      // Redirect to home page after a short delay
-      setTimeout(() => {
-       window.location.href="/"
-      }, 1500);
-    } catch (error) {
-      console.error('Login error:', error);
-      if (error.code === 'auth/wrong-password') {
-        showMessage('error', 'Incorrect password. Please try again.');
-      } else if (error.code === 'auth/user-not-found') {
-        showMessage('error', 'User not found. Please check your email.');
-      } else if (error.code === 'auth/user-disabled') {
-        showMessage('error', 'Your account has been disabled. Please contact administrator.');
-      } else if (error.code === 'auth/too-many-requests') {
-        showMessage('error', 'Too many login attempts. Please try again later.');
-      } else {
-        showMessage('error', error.message || 'Login failed. Please try again.');
-      }
-    } finally {
-      setLoading(false);
-    }
+      let token = localStorage.getItem('session_token');
+      if (!token) { token = generateToken(); localStorage.setItem('session_token', token); }
+      await saveSession(cred.user.uid, token);
+      showMsg('success', 'Login successful! Redirecting…');
+      setTimeout(() => router.push('/'), 1200);
+    } catch (err) {
+      const map = {
+        'auth/wrong-password':   'Incorrect password.',
+        'auth/user-not-found':   'User not found.',
+        'auth/user-disabled':    'Account disabled. Contact administrator.',
+        'auth/too-many-requests':'Too many attempts. Try again later.',
+      };
+      showMsg('error', map[err.code] || err.message || 'Login failed.');
+    } finally { setLoading(false); }
   };
 
-  // Handle forgot password
   const handleForgotPassword = async () => {
-    if (!email) {
-      showMessage('warning', 'Please enter your email first');
-      setView('login');
-      return;
-    }
-
-    // Check if account exists and is active before sending reset link
+    if (!email) { showMsg('warning', 'Please enter your email first'); return; }
     setLoading(true);
     try {
-      const emailCheck = await checkEmailAndStatus();
-      
-      if (!emailCheck.exists) {
-        showMessage('error', 'Email not found. Please check your email or contact administrator.');
-        setLoading(false);
-        return;
+      const chk = await checkEmailAndStatus();
+      if (!chk.exists) { showMsg('error', 'Email not found.'); return; }
+      if (chk.status?.toLowerCase() !== 'active') {
+        showMsg('error', `Account is ${chk.status}. Contact administrator.`); return;
       }
-
-      // Check user status - DON'T proceed if not active
-      if (emailCheck.status && emailCheck.status.toLowerCase() !== 'active') {
-        showMessage('error', `Cannot send reset link. Your account is ${emailCheck.status}. Please contact administrator.`);
-        setLoading(false);
-        return; // STOP HERE - Don't send reset link
-      }
-
-      // Send password reset email only if account is active
       await sendPasswordResetEmail(auth, email);
-      showMessage('success', 'Password reset link sent! Please check your email inbox.');
+      showMsg('success', 'Reset link sent! Check your inbox.');
       setView('resetLinkSent');
-    } catch (error) {
-      console.error('Password reset error:', error);
-      if (error.code === 'auth/user-not-found') {
-        showMessage('error', 'Email not found. Please check your email address.');
-      } else if (error.code === 'auth/user-disabled') {
-        showMessage('error', 'Account is disabled. Please contact administrator.');
-      } else {
-        showMessage('error', error.message || 'Failed to send reset link. Please try again.');
-      }
-    } finally {
-      setLoading(false);
-    }
+    } catch (err) {
+      showMsg('error', err.message || 'Failed to send reset link.');
+    } finally { setLoading(false); }
   };
 
-  // Handle OTP resend
   const handleResendOtp = async () => {
-    if (otpResendDisabled) return;
-    
+    if (!canResend) return;
     setLoading(true);
     try {
-      // Check status again before resending OTP
-      const emailCheck = await checkEmailAndStatus();
-      
-      if (emailCheck.status && emailCheck.status.toLowerCase() !== 'active') {
-        showMessage('error', `Cannot resend OTP. Your account is ${emailCheck.status}. Please contact administrator.`);
-        setLoading(false);
-        return; // STOP HERE - Don't resend OTP
+      const chk = await checkEmailAndStatus();
+      if (chk.status?.toLowerCase() !== 'active') {
+        showMsg('error', `Account is ${chk.status}. Contact administrator.`); return;
       }
-
-      const otpSent = await sendOtp();
-      if (otpSent) {
-        showMessage('success', `New OTP sent to ${email}`);
-      }
-    } catch (error) {
-      console.error('Resend OTP error:', error);
-      showMessage('error', error.message || 'Failed to resend OTP');
-    } finally {
-      setLoading(false);
-    }
+      await sendOtp();
+    } finally { setLoading(false); }
   };
 
-  // Handle OTP input change
-  const handleOtpChange = (index, value) => {
-    if (value.length <= 1 && /^\d*$/.test(value)) {
-      const newOtp = [...otp];
-      newOtp[index] = value;
-      setOtp(newOtp);
-      
-      if (value && index < 5) {
-        document.getElementById(`otp-${index + 1}`)?.focus();
-      }
-    }
-  };
+  const timerLabel = `${Math.floor(otpTimer / 60)}:${(otpTimer % 60).toString().padStart(2, '0')}`;
+
+  // Shared spinner
+  const Spinner = () => (
+    <span style={{
+      display: 'inline-block',
+      width: '16px', height: '16px',
+      border: '2px solid rgba(255,255,255,0.4)',
+      borderTopColor: '#fff',
+      borderRadius: '50%',
+      animation: 'spin 0.7s linear infinite',
+    }} />
+  );
 
   return (
     <>
       {contextHolder}
       <div className="min-h-screen bg-gradient-to-br from-rose-50 via-pink-50 to-orange-50 flex items-center justify-center p-3 sm:p-4 md:p-6">
-        {/* Animated Background Orbs */}
+
+        {/* bg orbs */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
-          <div className="absolute top-10 sm:top-20 left-5 sm:left-10 w-48 sm:w-72 h-48 sm:h-72 bg-rose-300 rounded-full mix-blend-multiply filter blur-3xl opacity-20 animate-pulse"></div>
-          <div className="absolute bottom-10 sm:bottom-20 right-5 sm:right-10 w-48 sm:w-72 h-48 sm:h-72 bg-orange-300 rounded-full mix-blend-multiply filter blur-3xl opacity-20 animate-pulse" style={{animationDelay: '1s'}}></div>
-          <div className="absolute top-1/2 left-1/2 w-48 sm:w-72 h-48 sm:h-72 bg-pink-300 rounded-full mix-blend-multiply filter blur-3xl opacity-20 animate-pulse" style={{animationDelay: '2s'}}></div>
+          <div className="absolute top-10 left-5 w-64 h-64 bg-rose-300 rounded-full mix-blend-multiply blur-3xl opacity-20 animate-pulse" />
+          <div className="absolute bottom-10 right-5 w-64 h-64 bg-orange-300 rounded-full mix-blend-multiply blur-3xl opacity-20 animate-pulse" style={{ animationDelay: '1s' }} />
+          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 bg-pink-300 rounded-full mix-blend-multiply blur-3xl opacity-20 animate-pulse" style={{ animationDelay: '2s' }} />
         </div>
 
-        <div className="w-full max-w-7xl relative z-10">
+        <div className="w-full max-w-4xl relative z-10">
           <div className="bg-white/95 backdrop-blur-sm rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden">
-            <div className="grid lg:grid-cols-2 gap-0">
-              
-              {/* Left side - Organization Info */}
-              <div className="bg-gradient-to-br from-rose-600 via-pink-600 to-orange-500 p-4 sm:p-6 lg:p-8 text-white flex flex-col justify-center relative overflow-hidden">
-                {/* Decorative Circles */}
-                <div className="absolute inset-0 opacity-10">
-                  <div className="absolute top-5 sm:top-10 left-5 sm:left-10 w-24 sm:w-40 h-24 sm:h-40 border-2 sm:border-4 border-white rounded-full"></div>
-                  <div className="absolute bottom-5 sm:bottom-10 right-5 sm:right-10 w-40 sm:w-60 h-40 sm:h-60 border-2 sm:border-4 border-white rounded-full"></div>
-                  <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-60 sm:w-80 h-60 sm:h-80 border-2 sm:border-4 border-white rounded-full"></div>
+            <div className="grid lg:grid-cols-[2fr_3fr]">
+
+              {/* ── Left brand ── */}
+              <div className="bg-gradient-to-br from-rose-600 via-pink-600 to-orange-500 p-6 sm:p-8 text-white flex flex-col justify-center relative overflow-hidden">
+                <div className="absolute inset-0 opacity-10 pointer-events-none">
+                  <div className="absolute top-8 left-8 w-32 h-32 border-4 border-white rounded-full" />
+                  <div className="absolute bottom-8 right-8 w-52 h-52 border-4 border-white rounded-full" />
                 </div>
-                
-                <div className="relative z-10 space-y-3 sm:space-y-4 lg:space-y-6">
-                  {/* Logos and Header */}
+                <div className="relative z-10 space-y-4">
                   <div className="text-center">
-                   
-                    
-                    <h1 className="text-sm sm:text-lg lg:text-xl font-bold mb-1 sm:mb-2 leading-tight px-2">छत्तीस कोम समाज सेवा संस्थान</h1>
-                    <p className="text-xs sm:text-base lg:text-lg font-semibold mb-1">भीनमाल</p>
-        
+                    <h1 className="text-base sm:text-lg font-bold leading-snug mb-1">
+                      छत्तीस कोम समाज सेवा संस्थान
+                    </h1>
+                    <p className="text-sm font-semibold opacity-80">भीनमाल</p>
                   </div>
-
-        
-
-                  {/* Admin Portal Badge */}
-                  <div className="bg-white/15 backdrop-blur-sm rounded-xl p-3 sm:p-4">
-                    <div className="flex items-center gap-2 sm:gap-3">
-                      <div className="bg-white/20 p-1.5 sm:p-2 rounded-lg backdrop-blur-sm">
-                        <Heart className="w-4 h-4 sm:w-5 md:w-6 sm:h-5 md:h-6" fill="currentColor" />
+                  <div className="bg-white/15 rounded-xl p-3 sm:p-4">
+                    <div className="flex items-center gap-3">
+                      <div className="bg-white/20 p-2 rounded-lg">
+                        <Heart className="w-5 h-5" fill="currentColor" />
                       </div>
                       <div>
-                        <h3 className="font-bold text-xs sm:text-sm lg:text-base">Admin Portal</h3>
-                        <p className="text-[10px] sm:text-xs opacity-90">Matrimonial Services Management</p>
+                        <p className="font-bold text-sm">Admin Portal</p>
+                        <p className="text-xs opacity-75">Matrimonial Services</p>
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Right side - Forms */}
-              <div className="p-6 sm:p-8 lg:p-12 flex flex-col justify-center">
-                {/* Step 1: Enter Email (Login) */}
+              {/* ── Right form ── */}
+              <div className="p-6 sm:p-8 lg:p-10 flex flex-col justify-center min-h-[400px]">
+
+                {/* STEP 1 — Email */}
                 {view === 'login' && (
-                  <div className="space-y-4 sm:space-y-6 animate-fadeIn">
+                  <div className="space-y-5 animate-fadeIn">
                     <div>
-                      <h2 className="text-2xl sm:text-3xl font-bold text-gray-900 mb-1 sm:mb-2">Welcome Back</h2>
-                      <p className="text-sm sm:text-base text-gray-600">Enter your email to verify your account</p>
+                      <h2 className="text-2xl font-bold text-gray-900 mb-1">Welcome Back</h2>
+                      <p className="text-sm text-gray-500">Enter your email to continue</p>
                     </div>
-
-                    <div className="space-y-4 sm:space-y-5">
-                      <div>
-                        <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-2">Email Address</label>
-                        <div className="relative">
-                          <Mail className="absolute left-3 sm:left-4 top-1/2 transform -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-gray-400" />
-                          <input
-                            type="email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            onKeyPress={(e) => e.key === 'Enter' && handleEmailSubmit()}
-                            className="w-full pl-10 sm:pl-12 pr-3 sm:pr-4 py-2.5 sm:py-3 text-sm sm:text-base border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
-                            placeholder="admin@example.com"
-                          />
-                        </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-500 mb-1.5 uppercase tracking-wider">
+                        Email Address
+                      </label>
+                      <div className="relative">
+                        <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                        <input
+                          type="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && handleEmailSubmit()}
+                          className="w-full pl-10 pr-4 py-3 text-sm border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
+                          placeholder="admin@example.com"
+                        />
                       </div>
-
-                      <button
-                        onClick={handleEmailSubmit}
-                        disabled={loading || !email}
-                        className="w-full bg-gradient-to-r from-rose-600 to-orange-600 text-white py-2.5 sm:py-3 rounded-xl text-sm sm:text-base font-semibold hover:from-rose-700 hover:to-orange-700 transition-all flex items-center justify-center gap-2 shadow-lg shadow-rose-200 disabled:opacity-50"
-                      >
-                        {loading ? 'Checking...' : 'Continue'}
-                        {!loading && <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />}
+                    </div>
+                    <button
+                      onClick={handleEmailSubmit}
+                      disabled={loading || !email}
+                      className="w-full bg-gradient-to-r from-rose-600 to-orange-500 text-white py-3 rounded-xl text-sm font-semibold hover:from-rose-700 hover:to-orange-600 transition-all flex items-center justify-center gap-2 shadow-lg shadow-rose-200/60 disabled:opacity-50"
+                    >
+                      {loading ? <><Spinner /> Checking…</> : <>Continue <ArrowRight className="w-4 h-4" /></>}
+                    </button>
+                    <div className="text-center">
+                      <button onClick={handleForgotPassword} className="text-xs text-rose-500 hover:text-rose-700 font-medium">
+                        Forgot Password?
                       </button>
-
-                      <div className="text-center pt-2 sm:pt-4">
-                        <button
-                          onClick={handleForgotPassword}
-                          className="text-xs sm:text-sm text-rose-600 hover:text-rose-700 font-medium"
-                        >
-                          Forgot Password?
-                        </button>
-                      </div>
                     </div>
                   </div>
                 )}
 
-                {/* Step 2: Enter OTP and Password (Login) */}
+                {/* STEP 2 — OTP + Password */}
                 {view === 'loginOtp' && (
-                  <div className="space-y-4 sm:space-y-6 animate-fadeIn">
+                  <div className="space-y-5 animate-fadeIn">
                     <div>
                       <button
-                        onClick={() => {
-                          setView('login');
-                          setOtp(['', '', '', '', '', '']);
-                          setIsOtpVerified(false);
-                          setOtpTimer(0);
-                        }}
-                        className="text-rose-600 hover:text-rose-700 font-medium mb-3 sm:mb-4 flex items-center gap-1 text-sm sm:text-base"
+                        onClick={() => { setView('login'); setOtpValue(''); setIsOtpVerified(false); setOtpTimer(0); }}
+                        className="text-rose-500 text-sm font-medium mb-3 flex items-center gap-1 hover:text-rose-700"
                       >
                         ← Change email
                       </button>
-                      <h2 className="text-2xl sm:text-3xl font-bold text-gray-900 mb-1 sm:mb-2">
-                        {isOtpVerified ? 'Enter Password' : 'Verify OTP'}
-                      </h2>
-                      <p className="text-sm sm:text-base text-gray-600">
-                        {isOtpVerified 
-                          ? 'OTP verified! Now enter your password' 
-                          : `Enter the OTP sent to ${email}`}
-                      </p>
-                      {!isOtpVerified && otpTimer > 0 && (
-                        <p className="text-xs text-red-500 mt-1">
-                          OTP expires in: {Math.floor(otpTimer / 60)}:{(otpTimer % 60).toString().padStart(2, '0')}
-                        </p>
-                      )}
-                    </div>
 
-                    <div className="space-y-4 sm:space-y-5">
                       {!isOtpVerified ? (
                         <>
-                          <div>
-                            <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-2 sm:mb-3">Verification Code</label>
-                            <div className="flex gap-1.5 sm:gap-2 justify-between">
-                              {otp.map((digit, index) => (
-                                <input
-                                  key={index}
-                                  id={`otp-${index}`}
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={1}
-                                  value={digit}
-                                  onChange={(e) => handleOtpChange(index, e.target.value)}
-                                  className="w-10 h-12 sm:w-12 sm:h-14 text-center text-xl sm:text-2xl font-bold border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
-                                />
-                              ))}
-                            </div>
-                            <div className="mt-2 flex justify-between items-center">
-                              <button
-                                onClick={handleResendOtp}
-                                disabled={otpResendDisabled || loading}
-                                className="text-xs sm:text-sm text-gray-600 hover:text-rose-600 font-medium disabled:opacity-50 disabled:cursor-not-allowed"
-                              >
-                                Didn't receive code? <span className="text-rose-600">Resend OTP</span>
-                              </button>
-                              {otpResendDisabled && otpTimer > 0 && (
-                                <span className="text-xs text-gray-500">
-                                  Resend in {otpTimer}s
-                                </span>
-                              )}
-                            </div>
+                          <div className="flex items-center gap-2 mb-1">
+                            <Shield className="w-5 h-5 text-rose-500 flex-shrink-0" />
+                            <h2 className="text-xl font-bold text-gray-900">Enter OTP</h2>
                           </div>
-
-                          <button
-                            onClick={handleVerifyOtp}
-                            disabled={loading || otp.join('').length !== 6 || otpTimer <= 0}
-                            className="w-full bg-gradient-to-r from-rose-600 to-orange-600 text-white py-2.5 sm:py-3 rounded-xl text-sm sm:text-base font-semibold hover:from-rose-700 hover:to-orange-700 transition-all shadow-lg shadow-rose-200 disabled:opacity-50"
-                          >
-                            {loading ? 'Verifying OTP...' : 'Verify OTP'}
-                          </button>
+                          <p className="text-sm text-gray-500">
+                            Code sent to <span className="font-semibold text-gray-700">{email}</span>
+                          </p>
+                          {otpTimer > 0 && (
+                            <p className="text-xs text-rose-400 mt-0.5">Expires in {timerLabel}</p>
+                          )}
                         </>
                       ) : (
                         <>
-                          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl mb-2">
-                            <div className="flex items-center gap-2 text-emerald-700">
-                              <CheckCircle className="w-5 h-5" />
-                              <span className="text-sm font-medium">OTP verified successfully!</span>
-                            </div>
-                          </div>
-
-                          <div>
-                            <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-2">Password</label>
-                            <div className="relative">
-                              <Lock className="absolute left-3 sm:left-4 top-1/2 transform -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-gray-400" />
-                              <input
-                                type={showPassword ? "text" : "password"}
-                                value={password}
-                                onChange={(e) => setPassword(e.target.value)}
-                                onKeyPress={(e) => e.key === 'Enter' && handleLoginWithPassword()}
-                                className="w-full pl-10 sm:pl-12 pr-10 sm:pr-12 py-2.5 sm:py-3 text-sm sm:text-base border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
-                                placeholder="••••••••"
-                              />
-                              <button
-                                onClick={() => setShowPassword(!showPassword)}
-                                className="absolute right-3 sm:right-4 top-1/2 transform -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                              >
-                                {showPassword ? <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Eye className="w-4 h-4 sm:w-5 sm:h-5" />}
-                              </button>
-                            </div>
-                          </div>
-
-                          <button
-                            onClick={handleLoginWithPassword}
-                            disabled={loading || !password}
-                            className="w-full bg-gradient-to-r from-rose-600 to-orange-600 text-white py-2.5 sm:py-3 rounded-xl text-sm sm:text-base font-semibold hover:from-rose-700 hover:to-orange-700 transition-all flex items-center justify-center gap-2 shadow-lg shadow-rose-200 disabled:opacity-50"
-                          >
-                            {loading ? 'Logging in...' : 'Sign In'}
-                            {!loading && <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5" />}
-                          </button>
+                          <h2 className="text-xl font-bold text-gray-900 mb-1">Enter Password</h2>
+                          <p className="text-sm text-gray-500">One last step — enter your password</p>
                         </>
                       )}
                     </div>
-                  </div>
-                )}
 
-                {/* Forgot Password - Enter Email */}
-                {view === 'forgot' && (
-                  <div className="space-y-4 sm:space-y-6 animate-fadeIn">
-                    <div>
-                      <button
-                        onClick={() => setView('login')}
-                        className="text-rose-600 hover:text-rose-700 font-medium mb-3 sm:mb-4 flex items-center gap-1 text-sm sm:text-base"
-                      >
-                        ← Back to login
-                      </button>
-                      <h2 className="text-2xl sm:text-3xl font-bold text-gray-900 mb-1 sm:mb-2">Forgot Password?</h2>
-                      <p className="text-sm sm:text-base text-gray-600">Enter your email to receive password reset link</p>
-                    </div>
-
-                    <div className="space-y-4 sm:space-y-5">
-                      <div>
-                        <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-2">Email Address</label>
-                        <div className="relative">
-                          <Mail className="absolute left-3 sm:left-4 top-1/2 transform -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-gray-400" />
-                          <input
-                            type="email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && handleForgotPassword()}
-                            className="w-full pl-10 sm:pl-12 pr-3 sm:pr-4 py-2.5 sm:py-3 text-sm sm:text-base border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
-                            placeholder="admin@example.com"
-                          />
+                    {!isOtpVerified ? (
+                      <>
+                        {/* ── OTP Input ── */}
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-500 mb-2.5 uppercase tracking-wider">
+                            6-Digit Code
+                          </label>
+                          <OtpInput value={otpValue} onChange={setOtpValue} disabled={loading} />
+                          <p className="text-xs text-gray-400 mt-2">
+                            💡 Tap the boxes and type, or just paste your code
+                          </p>
                         </div>
-                      </div>
 
-                      <button
-                        onClick={handleForgotPassword}
-                        disabled={loading || !email}
-                        className="w-full bg-gradient-to-r from-rose-600 to-orange-600 text-white py-2.5 sm:py-3 rounded-xl text-sm sm:text-base font-semibold hover:from-rose-700 hover:to-orange-700 transition-all shadow-lg shadow-rose-200 disabled:opacity-50"
-                      >
-                        {loading ? 'Checking...' : 'Send Reset Link'}
-                      </button>
-                    </div>
+                        <div className="flex items-center justify-between text-xs">
+                          <button
+                            onClick={handleResendOtp}
+                            disabled={!canResend || loading}
+                            className="text-gray-400 hover:text-rose-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                          >
+                            Didn't get it? <span className="text-rose-500 font-semibold">Resend OTP</span>
+                          </button>
+                          {!canResend && otpTimer > 0 && (
+                            <span className="text-gray-400 tabular-nums">Resend in {otpTimer}s</span>
+                          )}
+                        </div>
+
+                        <button
+                          onClick={verifyOtp}
+                          disabled={loading || otpValue.length !== 6 || otpTimer <= 0}
+                          className="w-full bg-gradient-to-r from-rose-600 to-orange-500 text-white py-3 rounded-xl text-sm font-semibold hover:from-rose-700 hover:to-orange-600 transition-all shadow-lg shadow-rose-200/60 disabled:opacity-50 flex items-center justify-center gap-2"
+                        >
+                          {loading ? <><Spinner /> Verifying…</> : 'Verify OTP'}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-2.5 p-3 bg-emerald-50 border border-emerald-200 rounded-xl">
+                          <CheckCircle className="w-5 h-5 text-emerald-500 flex-shrink-0" />
+                          <span className="text-sm font-medium text-emerald-700">OTP verified successfully</span>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-500 mb-1.5 uppercase tracking-wider">
+                            Password
+                          </label>
+                          <div className="relative">
+                            <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type={showPassword ? 'text' : 'password'}
+                              value={password}
+                              onChange={(e) => setPassword(e.target.value)}
+                              onKeyDown={(e) => e.key === 'Enter' && handleLoginWithPassword()}
+                              autoFocus
+                              className="w-full pl-10 pr-11 py-3 text-sm border-2 border-gray-200 rounded-xl focus:border-rose-500 focus:outline-none transition-colors"
+                              placeholder="••••••••"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPassword(!showPassword)}
+                              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                            >
+                              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        <button
+                          onClick={handleLoginWithPassword}
+                          disabled={loading || !password}
+                          className="w-full bg-gradient-to-r from-rose-600 to-orange-500 text-white py-3 rounded-xl text-sm font-semibold hover:from-rose-700 hover:to-orange-600 transition-all flex items-center justify-center gap-2 shadow-lg shadow-rose-200/60 disabled:opacity-50"
+                        >
+                          {loading ? <><Spinner /> Signing in…</> : <>Sign In <ArrowRight className="w-4 h-4" /></>}
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
 
-                {/* Reset Link Sent Confirmation */}
+                {/* Reset link sent */}
                 {view === 'resetLinkSent' && (
-                  <div className="space-y-4 sm:space-y-6 animate-fadeIn text-center">
-                    <div className="flex justify-center mb-2 sm:mb-4">
-                      <div className="bg-emerald-100 p-3 sm:p-4 rounded-full">
-                        <CheckCircle className="w-12 h-12 sm:w-16 sm:h-16 text-emerald-600" />
+                  <div className="text-center space-y-4 animate-fadeIn">
+                    <div className="flex justify-center">
+                      <div className="bg-emerald-100 p-4 rounded-full">
+                        <CheckCircle className="w-12 h-12 text-emerald-500" />
                       </div>
                     </div>
-                    
                     <div>
-                      <h2 className="text-2xl sm:text-3xl font-bold text-gray-900 mb-1 sm:mb-2">Check Your Email</h2>
-                      <p className="text-sm sm:text-base text-gray-600 mb-1 sm:mb-2">
-                        We've sent a password reset link to
-                      </p>
-                      <p className="text-rose-600 font-semibold text-base sm:text-lg mb-2 sm:mb-4 break-all px-2">{email}</p>
-                      <p className="text-xs sm:text-sm text-gray-500 px-2">
-                        Click the link in the email to reset your password. The link will expire in 1 hour.
-                      </p>
+                      <h2 className="text-2xl font-bold text-gray-900 mb-1">Check Your Email</h2>
+                      <p className="text-sm text-gray-500 mb-1">Reset link sent to</p>
+                      <p className="text-rose-600 font-semibold break-all">{email}</p>
+                      <p className="text-xs text-gray-400 mt-2">Link expires in 1 hour</p>
                     </div>
-
-                    <div className="space-y-2 sm:space-y-3 pt-2 sm:pt-4">
-                      <button
-                        onClick={() => setView('login')}
-                        className="text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1 mx-auto text-sm sm:text-base"
-                      >
-                        ← Back to login
-                      </button>
-                    </div>
+                    <button onClick={() => setView('login')} className="text-rose-500 hover:text-rose-700 text-sm font-medium">
+                      ← Back to login
+                    </button>
                   </div>
                 )}
+
               </div>
             </div>
           </div>
 
-          <div className="text-center mt-4 sm:mt-6 text-gray-600 text-xs sm:text-sm px-4">
-            <p>© 2025 छत्तीस कोम समाज सेवा संस्थान. All rights reserved.</p>
-          </div>
+          <p className="text-center mt-4 text-gray-400 text-xs">
+            © 2025 छत्तीस कोम समाज सेवा संस्थान. All rights reserved.
+          </p>
         </div>
 
-        <style jsx>{`
+        <style>{`
           @keyframes fadeIn {
-            from {
-              opacity: 0;
-              transform: translateY(10px);
-            }
-            to {
-              opacity: 1;
-              transform: translateY(0);
-            }
+            from { opacity:0; transform:translateY(8px); }
+            to   { opacity:1; transform:translateY(0); }
           }
-          .animate-fadeIn {
-            animation: fadeIn 0.3s ease-out;
-          }
+          @keyframes spin { to { transform: rotate(360deg); } }
+          .animate-fadeIn { animation: fadeIn 0.25s ease-out; }
         `}</style>
       </div>
     </>
